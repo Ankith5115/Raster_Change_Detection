@@ -1,0 +1,244 @@
+"""
+Raster Change Detection — Streamlit app.
+
+Run with:
+    streamlit run app.py
+
+Workflow:
+  1. In the sidebar, give a path to the OLD raster and the NEW raster.
+     Each path may be a single file OR a folder (a picker appears for folders).
+     Give an output folder for the saved results.
+  2. The body shows three panels: OLD image, NEW image, and the CHANGE map.
+  3. Under each panel are its statistics; the change panel gets full change stats.
+"""
+
+import os
+import traceback
+
+import streamlit as st
+
+import raster_utils as ru
+
+st.set_page_config(page_title="Raster Change Detection", layout="wide")
+
+
+# --------------------------------------------------------------------------- #
+#  Sidebar — inputs
+# --------------------------------------------------------------------------- #
+def pick_file(label: str, path: str) -> str | None:
+    """Resolve a file/folder path to a single raster, with a picker for folders."""
+    if not path.strip():
+        return None
+    files = ru.list_rasters(path)
+    if not files:
+        st.sidebar.error(f"{label}: no raster files found at that path.")
+        return None
+    if len(files) == 1:
+        return files[0]
+    names = [os.path.basename(f) for f in files]
+    choice = st.sidebar.selectbox(f"{label} — choose file", names, key=f"pick_{label}")
+    return files[names.index(choice)]
+
+
+st.sidebar.title("🛰️ Change Detection")
+st.sidebar.caption("Compare an old and a new raster, pixel-by-pixel.")
+
+old_path = st.sidebar.text_input("Old raster (file or folder)", key="old_path")
+new_path = st.sidebar.text_input("New raster (file or folder)", key="new_path")
+out_path = st.sidebar.text_input("Output folder", key="out_path")
+
+st.sidebar.markdown("---")
+threshold = st.sidebar.number_input(
+    "Change threshold (raster value units)",
+    min_value=0.0, value=0.0, step=0.5,
+    help="A pixel counts as 'changed' when |new − old| exceeds this. "
+         "0 counts every non-zero change.",
+)
+
+old_file = pick_file("Old", old_path)
+new_file = pick_file("New", new_path)
+
+st.sidebar.markdown("---")
+detection_mode = st.sidebar.radio(
+    "Detection type",
+    ["Pixel change", "Area change", "Vegetation change"],
+    index=0,
+    help="Pixel change compares raw pixel values. "
+         "Area change segments the old and new imagery into objects, compares "
+         "matching objects between dates, and flags the ones that changed. "
+         "Vegetation change is coming soon.",
+)
+
+min_area_px = 25
+spatial_radius = 15
+color_radius = 25
+max_move_px = 0.0
+if detection_mode == "Area change":
+    min_area_px = int(st.sidebar.number_input(
+        "Minimum object size (pixels)",
+        min_value=1, value=25, step=5,
+        help="Change objects smaller than this are treated as noise and ignored.",
+    ))
+    spatial_radius = st.sidebar.number_input(
+        "Segmentation spatial radius (px)",
+        min_value=1, max_value=100, value=15, step=1,
+        help="Mean-shift segmentation window size in pixels. Larger values "
+             "merge neighboring pixels into bigger, smoother objects; "
+             "smaller values preserve finer detail but produce more, smaller objects.",
+    )
+    color_radius = st.sidebar.number_input(
+        "Segmentation color radius (0-255)",
+        min_value=1, max_value=100, value=25, step=1,
+        help="How similar neighboring pixels' color/brightness must be to be "
+             "grouped into the same object. Larger values tolerate more color "
+             "variation (fewer, coarser objects); smaller values split on subtler "
+             "color differences (more, finer objects).",
+    )
+    max_move_px = st.sidebar.number_input(
+        "Max structure move distance (pixels, 0 = auto)",
+        min_value=0.0, value=0.0, step=10.0,
+        help="How far apart a 'disappeared' object and an 'appeared' object can be "
+             "and still be flagged as the same structure having moved. "
+             "0 picks this automatically from the image size.",
+    )
+
+run = st.sidebar.button("▶ Run change detection", type="primary", use_container_width=True)
+save = st.sidebar.checkbox("Save outputs to output folder", value=True)
+
+
+# --------------------------------------------------------------------------- #
+#  Main
+# --------------------------------------------------------------------------- #
+st.title("Raster Change Detection")
+
+if not run:
+    st.info(
+        "Enter an **old** and **new** raster path in the sidebar (single file or "
+        "folder), an **output folder**, then press **Run change detection**.\n\n"
+        "The new raster is automatically reprojected / resampled onto the old "
+        "raster's grid before comparison."
+    )
+    st.stop()
+
+if not old_file or not new_file:
+    st.error("Both an old and a new raster must be selected.")
+    st.stop()
+
+st.caption(f"Detection type: **{detection_mode}**")
+if detection_mode == "Vegetation change":
+    st.warning(
+        "**Vegetation change** is not implemented yet — showing **Pixel change** "
+        "results for now."
+    )
+
+try:
+    with st.spinner("Loading rasters…"):
+        old = ru.load_raster(old_file)
+        new = ru.load_raster(new_file)
+
+    with st.spinner("Aligning new raster onto old grid…"):
+        new_aligned = ru.align_to(old, new)
+
+    old_img = ru.to_display_image(old["data"])
+    new_img = ru.to_display_image(new_aligned)
+
+    c_old, c_new, c_chg = st.columns(3, gap="medium")
+
+    with c_old:
+        st.subheader("Old raster")
+        st.image(old_img, use_container_width=True)
+        st.caption(old["name"])
+        st.table(ru.raster_stats(old))
+
+    with c_new:
+        st.subheader("New raster")
+        st.image(new_img, use_container_width=True)
+        st.caption(new["name"] + "  (aligned to old grid)")
+        st.table(ru.raster_stats(new))
+
+    saved_dir = out_path.strip().strip('"')
+
+    # ------------------------------------------------------------------- #
+    #  Area change — object appearance / disappearance
+    # ------------------------------------------------------------------- #
+    if detection_mode == "Area change":
+        with st.spinner("Detecting area changes…"):
+            result = ru.compute_area_change(
+                old, new_aligned, threshold, min_area_px, max_move_px or None,
+                spatial_radius=spatial_radius, color_radius=color_radius,
+            )
+            overlay_img = ru.area_change_image(new_aligned, result)
+
+        with c_chg:
+            st.subheader("Area change")
+            st.image(overlay_img, use_container_width=True)
+            st.caption(
+                "🟠 moved structure · 🔴 collapsed structure · 🟢 new structure · "
+                "faint red/green = other removed/appeared (bold outline = flagged as man-made)"
+            )
+            st.info(ru.describe_area_change(result, old))
+            st.table(ru.area_change_stats(result, old))
+
+        if result["regions"]:
+            with st.expander(f"Detected change objects ({result['num_objects']}) — largest first"):
+                rows = [{
+                    "ID": r["id"],
+                    "Category": r["category"],
+                    "Type": r["sign"],
+                    "Structure-like": "yes" if r["is_structure"] else "no",
+                    "Area": ru._area_str(r["area_px"], old),
+                    "Pixels": f'{r["area_px"]:,}',
+                    "Centroid (col,row)": f'{r["centroid"][0]:.0f}, {r["centroid"][1]:.0f}',
+                    "Moved distance (px)": f'{r["move_distance_px"]:.0f}' if r.get("move_distance_px") is not None else "",
+                } for r in result["regions"][:100]]
+                st.table(rows)
+
+        if save:
+            if not saved_dir:
+                st.warning("No output folder given — skipping save.")
+            else:
+                stats_bundle = {
+                    "summary": ru.describe_area_change(result, old),
+                    "old_raster": ru.raster_stats(old),
+                    "new_raster": ru.raster_stats(new),
+                    "area_change": ru.area_change_stats(result, old),
+                    "regions": result["regions"],
+                    "threshold": result["threshold"],
+                    "min_area_px": min_area_px,
+                    "max_move_px": result["max_move_px"],
+                }
+                written = ru.save_area_outputs(saved_dir, old, result, overlay_img, stats_bundle)
+                st.success("Saved:\n\n" + "\n".join(f"- `{p}`" for p in written))
+
+    # ------------------------------------------------------------------- #
+    #  Pixel change  (also the fallback for the not-yet-built Vegetation mode)
+    # ------------------------------------------------------------------- #
+    else:
+        with st.spinner("Computing change…"):
+            diff = ru.compute_change(old, new_aligned)
+            change_img = ru.change_display_image(diff, threshold)
+
+        with c_chg:
+            st.subheader("Change map")
+            st.image(change_img, use_container_width=True)
+            st.caption("Yellow → Red = increasing change magnitude · White = below threshold")
+            st.info(ru.describe_change(diff, old, threshold))
+            st.table(ru.change_stats(diff, old, threshold))
+
+        if save:
+            if not saved_dir:
+                st.warning("No output folder given — skipping save.")
+            else:
+                stats_bundle = {
+                    "summary": ru.describe_change(diff, old, threshold),
+                    "old_raster": ru.raster_stats(old),
+                    "new_raster": ru.raster_stats(new),
+                    "change": ru.change_stats(diff, old, threshold),
+                    "threshold": threshold,
+                }
+                written = ru.save_outputs(saved_dir, old, diff, change_img, stats_bundle)
+                st.success("Saved:\n\n" + "\n".join(f"- `{p}`" for p in written))
+
+except Exception as exc:  # surface the real error instead of a blank page
+    st.error(f"Something went wrong: {exc}")
+    st.code(traceback.format_exc())
