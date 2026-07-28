@@ -19,7 +19,7 @@ import streamlit as st
 
 import raster_utils as ru
 
-st.set_page_config(page_title="Raster Change Detection", layout="wide")
+st.set_page_config(page_title="GeoDelta", layout="wide")
 
 
 # --------------------------------------------------------------------------- #
@@ -40,8 +40,8 @@ def pick_file(label: str, path: str) -> str | None:
     return files[names.index(choice)]
 
 
-st.sidebar.title("🛰️ Change Detection")
-st.sidebar.caption("Compare an old and a new raster, pixel-by-pixel.")
+st.sidebar.title("🛰️ GeoDelta")
+st.sidebar.caption("AI-powered Cloud Platform for Automated Satellite & Aerial Image Change Detection")
 
 old_path = st.sidebar.text_input("Old raster (file or folder)", key="old_path")
 new_path = st.sidebar.text_input("New raster (file or folder)", key="new_path")
@@ -109,7 +109,7 @@ save = st.sidebar.checkbox("Save outputs to output folder", value=True)
 # --------------------------------------------------------------------------- #
 #  Main
 # --------------------------------------------------------------------------- #
-st.title("Raster Change Detection")
+st.title("GeoDelta")
 
 if not run:
     st.info(
@@ -148,12 +148,14 @@ try:
         st.subheader("Old raster")
         st.image(old_img, use_container_width=True)
         st.caption(old["name"])
+        st.caption("📅 Date: —")
         st.table(ru.raster_stats(old))
 
     with c_new:
         st.subheader("New raster")
         st.image(new_img, use_container_width=True)
         st.caption(new["name"] + "  (aligned to old grid)")
+        st.caption("📅 Date: —")
         st.table(ru.raster_stats(new))
 
     saved_dir = out_path.strip().strip('"')
