@@ -48,52 +48,46 @@ new_path = st.sidebar.text_input("New raster (file or folder)", key="new_path")
 out_path = st.sidebar.text_input("Output folder", key="out_path")
 
 st.sidebar.markdown("---")
-threshold = st.sidebar.number_input(
-    "Change threshold (raster value units)",
-    min_value=0.0, value=0.0, step=0.5,
-    help="A pixel counts as 'changed' when |new − old| exceeds this. "
-         "0 counts every non-zero change.",
-)
-
-old_file = pick_file("Old", old_path)
-new_file = pick_file("New", new_path)
-
-st.sidebar.markdown("---")
 detection_mode = st.sidebar.radio(
     "Detection type",
     ["Pixel change", "Area change", "Vegetation change"],
     index=0,
     help="Pixel change compares raw pixel values. "
-         "Area change segments the old and new imagery into objects, compares "
-         "matching objects between dates, and flags the ones that changed. "
+         "Area change runs ChangeUNet (a siamese ResNet18 + UNet model) to predict "
+         "which pixels changed, then groups them into objects and flags the ones "
+         "that look like structures appearing, disappearing, or moving. "
          "Vegetation change is coming soon.",
 )
 
+st.sidebar.markdown("---")
+if detection_mode == "Area change":
+    threshold = st.sidebar.slider(
+        "Change mask probability threshold",
+        min_value=0.0, max_value=1.0, value=0.5, step=0.01,
+        help="ChangeUNet outputs a per-pixel change probability. Pixels with "
+             "probability ≥ this value are treated as 'changed'. 0.5 is the "
+             "natural decision boundary.",
+    )
+else:
+    threshold = st.sidebar.number_input(
+        "Change threshold (raster value units)",
+        min_value=0.0, value=0.0, step=0.5,
+        help="A pixel counts as 'changed' when |new − old| exceeds this. "
+             "0 counts every non-zero change.",
+    )
+
+old_file = pick_file("Old", old_path)
+new_file = pick_file("New", new_path)
+
 min_area_px = 25
-spatial_radius = 15
-color_radius = 25
 max_move_px = 0.0
+weights_path = None
 if detection_mode == "Area change":
     min_area_px = int(st.sidebar.number_input(
         "Minimum object size (pixels)",
         min_value=1, value=25, step=5,
         help="Change objects smaller than this are treated as noise and ignored.",
     ))
-    spatial_radius = st.sidebar.number_input(
-        "Segmentation spatial radius (px)",
-        min_value=1, max_value=100, value=15, step=1,
-        help="Mean-shift segmentation window size in pixels. Larger values "
-             "merge neighboring pixels into bigger, smoother objects; "
-             "smaller values preserve finer detail but produce more, smaller objects.",
-    )
-    color_radius = st.sidebar.number_input(
-        "Segmentation color radius (0-255)",
-        min_value=1, max_value=100, value=25, step=1,
-        help="How similar neighboring pixels' color/brightness must be to be "
-             "grouped into the same object. Larger values tolerate more color "
-             "variation (fewer, coarser objects); smaller values split on subtler "
-             "color differences (more, finer objects).",
-    )
     max_move_px = st.sidebar.number_input(
         "Max structure move distance (pixels, 0 = auto)",
         min_value=0.0, value=0.0, step=10.0,
@@ -101,6 +95,16 @@ if detection_mode == "Area change":
              "and still be flagged as the same structure having moved. "
              "0 picks this automatically from the image size.",
     )
+    weights_path_input = st.sidebar.text_input(
+        "ChangeUNet weights (.pth), optional",
+        key="weights_path",
+        help="Path to a trained ChangeUNet checkpoint (a state_dict .pth/.pt file). "
+             "Leave blank to run the untrained/experimental model — an "
+             "ImageNet-pretrained ResNet18 encoder with a randomly-initialized "
+             "fusion/decoder/head. Results without a trained checkpoint are not "
+             "meaningful.",
+    )
+    weights_path = weights_path_input.strip().strip('"') or None
 
 run = st.sidebar.button("▶ Run change detection", type="primary", use_container_width=True)
 save = st.sidebar.checkbox("Save outputs to output folder", value=True)
@@ -129,6 +133,15 @@ if detection_mode == "Vegetation change":
     st.warning(
         "**Vegetation change** is not implemented yet — showing **Pixel change** "
         "results for now."
+    )
+if detection_mode == "Area change" and not weights_path:
+    st.warning(
+        "**ChangeUNet is running without trained weights** — using an "
+        "ImageNet-pretrained ResNet18 encoder with a randomly-initialized "
+        "fusion/decoder/head. This is an **experimental / untrained** "
+        "configuration: the resulting change mask is not meaningful and is shown "
+        "only to demonstrate the pipeline. Provide a weights (.pth) path in the "
+        "sidebar once a trained checkpoint is available."
     )
 
 try:
@@ -167,7 +180,7 @@ try:
         with st.spinner("Detecting area changes…"):
             result = ru.compute_area_change(
                 old, new_aligned, threshold, min_area_px, max_move_px or None,
-                spatial_radius=spatial_radius, color_radius=color_radius,
+                weights_path=weights_path,
             )
             overlay_img = ru.area_change_image(new_aligned, result)
 

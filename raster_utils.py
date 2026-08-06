@@ -340,123 +340,6 @@ def change_magnitude(old: dict, new_aligned: np.ma.MaskedArray) -> np.ma.MaskedA
     return np.ma.array(mag, mask=mask)
 
 
-def _segment_meanshift(
-    rgb_u8: np.ndarray,
-    valid_mask: np.ndarray,
-    spatial_radius: float,
-    color_radius: float,
-    min_segment_px: int,
-    max_working_dim: int = 800,
-) -> np.ndarray:
-    """
-    Segment an 8-bit RGB image via mean-shift + per-quantized-color
-    connected-component labelling. Returns (H,W) int32 label map where 0=invalid.
-    """
-    import cv2
-
-    h, w = rgb_u8.shape[:2]
-    scale_down = False
-    if max(h, w) > max_working_dim:
-        scale_down = True
-        s = max_working_dim / max(h, w)
-        w2, h2 = int(w * s), int(h * s)
-        img_w = cv2.resize(rgb_u8, (w2, h2), interpolation=cv2.INTER_AREA)
-        valid_w = cv2.resize(
-            valid_mask.astype("uint8"), (w2, h2), interpolation=cv2.INTER_NEAREST
-        ).astype(bool)
-    else:
-        img_w = rgb_u8
-        valid_w = valid_mask
-
-    fill_color = np.median(img_w[valid_w], axis=0) if valid_w.any() else np.array([0, 0, 0], dtype="uint8")
-    img_w = np.where(valid_w[..., None], img_w, fill_color.astype("uint8"))
-
-    smoothed = cv2.pyrMeanShiftFiltering(
-        np.ascontiguousarray(img_w),
-        sp=int(spatial_radius),
-        sr=int(color_radius),
-    )
-
-    bucket = max(4, int(color_radius) // 2)
-    q = smoothed.astype("int32") // bucket
-    q_key = q[..., 0] * 4096 + q[..., 1] * 64 + q[..., 2]
-    q_key[~valid_w] = -1
-
-    unique_colors = np.unique(q_key)
-    unique_colors = unique_colors[unique_colors != -1]
-
-    for retry in range(4):
-        if unique_colors.size <= 500:
-            break
-        bucket = bucket * 2
-        q = smoothed.astype("int32") // bucket
-        q_key = q[..., 0] * 4096 + q[..., 1] * 64 + q[..., 2]
-        q_key[~valid_w] = -1
-        unique_colors = np.unique(q_key)
-        unique_colors = unique_colors[unique_colors != -1]
-
-    kernel3 = np.ones((3, 3), np.uint8)
-    labels_w = np.zeros(q_key.shape, dtype="int32")
-    next_id = 1
-    sizes = [0]
-
-    for key in unique_colors:
-        color_mask = (q_key == key).astype("uint8")
-        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, kernel3)
-        n_comp, comp_lbl = cv2.connectedComponents(color_mask, connectivity=8)
-        for cid in range(1, n_comp):
-            comp_mask = (comp_lbl == cid) & valid_w
-            if not comp_mask.any():
-                continue
-            labels_w[comp_mask] = next_id
-            sizes.append(int(comp_mask.sum()))
-            next_id += 1
-
-    leftover = (labels_w == 0) & valid_w
-    if leftover.any():
-        n_comp, comp_lbl = cv2.connectedComponents(leftover.astype("uint8"), connectivity=8)
-        for cid in range(1, n_comp):
-            m = comp_lbl == cid
-            labels_w[m] = next_id
-            sizes.append(int(m.sum()))
-            next_id += 1
-
-    sizes = np.array(sizes)
-    small_ids = set(np.nonzero(sizes < min_segment_px)[0].tolist()) - {0}
-    if small_ids:
-        labels16 = labels_w.astype("uint16")
-        is_small = np.isin(labels16, np.array(sorted(small_ids), dtype="uint16"))
-        labels16[is_small] = 0
-        unresolved = is_small.copy()
-        iters = int(min(15, max(3, math.sqrt(min_segment_px) + 2)))
-        for _ in range(iters):
-            if not unresolved.any():
-                break
-            grown = cv2.dilate(labels16, kernel3)
-            labels16[unresolved] = grown[unresolved]
-            unresolved = (labels16 == 0) & valid_w
-        labels16[unresolved] = labels_w.astype("uint16")[unresolved]
-        labels_w = labels16.astype("int32")
-
-    if scale_down:
-        labels_full = cv2.resize(labels_w, (w, h), interpolation=cv2.INTER_NEAREST)
-    else:
-        labels_full = labels_w
-
-    labels_full[~valid_mask] = 0
-    return labels_full.astype("int32")
-
-
-def _union_labels(labels_old: np.ndarray, labels_new: np.ndarray) -> np.ndarray:
-    """Union two segmentations into elementary objects."""
-    old64 = labels_old.astype("int64")
-    new64 = labels_new.astype("int64")
-    combo = old64 * (int(new64.max()) + 1) + new64
-    combo[(labels_old == 0) | (labels_new == 0)] = -1
-    _, inverse = np.unique(combo, return_inverse=True)
-    return inverse.reshape(combo.shape).astype("int32")
-
-
 def _object_stats(
     old: dict, new_aligned: np.ma.MaskedArray, union_labels: np.ndarray
 ) -> dict:
@@ -580,22 +463,54 @@ def _classify_regions(regions: list[dict], max_move_px: float) -> None:
             r["category"] = "new" if r["is_structure"] else "appeared"
 
 
+# Lazily-built ChangeUNet models, keyed by (weights_path, device). raster_utils.py
+# has no Streamlit dependency (project rule), so this hand-rolled cache stands in
+# for @st.cache_resource - it just needs to survive Streamlit reruns, which a
+# module-level dict does for the life of the server process.
+_CHANGEUNET_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _get_changeunet_model(weights_path: str | None, device: str):
+    from changeunet import build_changeunet, load_weights
+
+    key = (weights_path or "", device)
+    model = _CHANGEUNET_CACHE.get(key)
+    if model is None:
+        # A full trained checkpoint overwrites the encoder too, so there's no
+        # need to download ImageNet weights first when one is being loaded.
+        model = build_changeunet(pretrained_encoder=not weights_path)
+        if weights_path:
+            model = load_weights(model, weights_path, device)
+        model = model.to(device).eval()
+        _CHANGEUNET_CACHE[key] = model
+    return model
+
+
 def compute_area_change(
     old: dict,
     new_aligned: np.ma.MaskedArray,
-    threshold: float = 0.0,
+    threshold: float = 0.5,
     min_area_px: int = 25,
     max_move_px: float | None = None,
-    spatial_radius: float = 15,
-    color_radius: float = 25,
+    weights_path: str | None = None,
+    device: str | None = None,
 ) -> dict:
     """
-    True object-based change detection (OBCD): segment old and new rasters
-    independently via mean-shift, union the segmentations into elementary objects,
-    compute per-object statistics, threshold on object-level magnitude, classify
-    shape/sign/category.
+    Deep-learning object-based change detection: ChangeUNet (siamese ResNet18
+    encoder + multi-scale feature fusion + UNet decoder, see changeunet.py)
+    predicts a per-pixel binary change mask directly. Connected components on
+    that mask give elementary change objects, which are then scored/classified
+    with the same shape-heuristic / moved-collapsed-new pipeline as before.
+
+    `threshold` is the sigmoid probability (0..1) above which a pixel counts as
+    changed - NOT a raster-value magnitude (that was the old mean-shift OBCD's
+    object-level threshold; ChangeUNet already makes a per-pixel decision, so
+    there's no object-level magnitude distribution left to auto-threshold).
     """
     import cv2
+    import torch
+
+    from changeunet import predict_change_mask
 
     valid = ~(np.ma.getmaskarray(old["data"]).any(axis=0)
               | np.ma.getmaskarray(new_aligned).any(axis=0))
@@ -603,28 +518,36 @@ def compute_area_change(
     old_rgb = to_display_image(old["data"])
     new_rgb = to_display_image(new_aligned)
 
-    min_segment_px = max(9, min_area_px // 2)
-    labels_old = _segment_meanshift(old_rgb, valid, spatial_radius, color_radius, min_segment_px)
-    labels_new = _segment_meanshift(new_rgb, valid, spatial_radius, color_radius, min_segment_px)
+    # Fill nodata pixels with the median valid color before inference, so the
+    # to_display_image dark nodata paint doesn't read as a spurious "change" edge.
+    fill = np.median(old_rgb[valid], axis=0).astype("uint8") if valid.any() else np.zeros(3, "uint8")
+    old_rgb_in = np.where(valid[..., None], old_rgb, fill)
+    new_rgb_in = np.where(valid[..., None], new_rgb, fill)
 
-    union = _union_labels(labels_old, labels_new)
-    stats = _object_stats(old, new_aligned, union)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model = _get_changeunet_model(weights_path, device)
+
+    bin_mask = predict_change_mask(
+        model, old_rgb_in, new_rgb_in, device=device, mask_threshold=float(threshold)
+    )
+    bin_mask = bin_mask.astype(bool) & valid  # nodata can never be "changed"
+
+    kernel3 = np.ones((3, 3), np.uint8)
+    bin_mask_clean = cv2.morphologyEx(bin_mask.astype("uint8"), cv2.MORPH_OPEN, kernel3)
+
+    n_comp, labels_cc = cv2.connectedComponents(bin_mask_clean, connectivity=8)
+    stats = _object_stats(old, new_aligned, labels_cc)
 
     regions = []
-    kept = np.zeros(union.shape, dtype="int32")
+    kept = np.zeros(labels_cc.shape, dtype="int32")
     n_obj = stats.get("n_obj", 1)
-    thr = 0.0
 
     if n_obj > 1:
-        mags = stats["magnitude"][1:]
-        thr = float(threshold) if threshold and threshold > 0 else (
-            float(mags.mean() + 2.0 * mags.std()) if mags.size else 0.0
-        )
         next_id = 1
         for i in range(1, n_obj):
-            if stats["magnitude"][i] <= thr or stats["area_px"][i] < min_area_px:
+            if stats["area_px"][i] < min_area_px:
                 continue
-            mask = union == i
+            mask = labels_cc == i
             shape = _shape_metrics(mask)
             x, y, w, h = cv2.boundingRect(mask.astype("uint8"))
             mean_signed = float(stats["mean_change"][i])
@@ -651,7 +574,7 @@ def compute_area_change(
     _classify_regions(regions, max_move_px)
 
     return {
-        "threshold": thr,
+        "threshold": float(threshold),
         "labels": kept,
         "regions": regions,
         "num_objects": len(regions),
